@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- RL weight sync: when the source and the reader share a host and their GPUs can peer, the reader
+  copies the source's arena GPU to GPU through a CUDA IPC handle published with the version, instead of
+  reading it through the NIC. 1.75-1.8x faster on one A40 host (16.06 GB, two receivers: 3.25 s ->
+  1.82 s); NCCL broadcast is still faster there (0.83 s, see `docs/results.md`). The mapping is closed
+  after each pull, so a dead source's GPU memory is not kept alive; any failure falls back to the RDMA
+  read of the same source. `CONNEX_RL_CUDA_IPC=0` turns it off; host arenas always use RDMA. Works with
+  an older registry (the handle is an extra field). The CUDA IPC helpers of the PP link moved to
+  `connex.cudaipc`. `weight_sync_bench.py local` now honours `--pub-buffers` and stops when the trainer
+  process dies instead of waiting for the timeout.
 - vLLM PP, one instance per stage: the stage server takes `vllm serve`'s defaults for `max_num_seqs` and
   `max_num_batched_tokens` (it used the engine defaults, 128 sequences, and failed with "No free indices"
   under more load than that); a step whose route has no live replica for a stage no longer crashes the

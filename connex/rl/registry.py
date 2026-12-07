@@ -28,7 +28,7 @@ class WeightRegistry:
         self.lock = threading.Lock()
         self.cv = threading.Condition(self.lock)
         self.latest = None          # {"version", "manifest"}
-        self.holders = {}           # version -> {member: {"url","addr","load","publisher"}}
+        self.holders = {}           # version -> {member: {"url","addr","load","publisher","ipc"}}
         self.members = {}           # member -> {"url","version","last_seen"}
         self.events = []            # (t, kind, member, detail) for observability
         self.reading = {}           # reader member -> [(version, source)] it was assigned
@@ -75,13 +75,13 @@ class WeightRegistry:
         return dead
 
     # -- versions ---------------------------------------------------------------
-    def publish(self, version, manifest, url, addr):
+    def publish(self, version, manifest, url, addr, ipc=None):
         with self.cv:
             if self.latest and version <= self.latest["version"]:
                 raise ValueError(f"version {version} <= latest {self.latest['version']}")
             self.latest = {"version": version, "manifest": manifest}
             self.holders[version] = {PUBLISHER: {"url": url, "addr": addr, "load": 0,
-                                                 "publisher": True}}
+                                                 "publisher": True, "ipc": ipc}}
             for v in [v for v in self.holders if v < version - 1]:
                 del self.holders[v]
             self._ev("publish", PUBLISHER, version)
@@ -111,7 +111,9 @@ class WeightRegistry:
             m, h = min(hs.items(), key=key)
             h["load"] += 1
             self.reading.setdefault(member, []).append((version, m))
-            return {"member": m, "url": h["url"], "addr": h["addr"]}
+            # "ipc": the source's CUDA IPC handle (connex.cudaipc), for readers
+            # on the same host; opaque to the registry
+            return {"member": m, "url": h["url"], "addr": h["addr"], "ipc": h.get("ipc")}
 
     def _release(self, version, source):
         h = self.holders.get(version, {}).get(source)
@@ -179,7 +181,7 @@ class WeightRegistry:
                 self.holders.get(version, {}).pop(member, None)
             return {"ok": bool(ok)}
 
-    def done(self, version, member, url, addr, hold=True):
+    def done(self, version, member, url, addr, hold=True, ipc=None):
         """``member`` has applied ``version``; with ``hold`` it keeps a full
         copy and serves it."""
         with self.cv:
@@ -188,7 +190,7 @@ class WeightRegistry:
             self.members[member].update(version=version, last_seen=time.time())
             if hold and version in self.holders:
                 self.holders[version][member] = {"url": url, "addr": addr, "load": 0,
-                                                 "publisher": False}
+                                                 "publisher": False, "ipc": ipc}
             self._ev("applied", member, version)
             self.cv.notify_all()
             return {"ok": True}

@@ -59,7 +59,8 @@ def connex_trainer(a, reg_url, q, rounds):
     torch.cuda.set_device(a.trainer_dev)
     torch.zeros(1, device="cuda")
     reg = RegistryClient(reg_url)
-    pub = WeightPublisher(reg, make_transport("connex-rs", lid=("bench", 0, 0, 0)), device="cuda")
+    pub = WeightPublisher(reg, make_transport("connex-rs", lid=("bench", 0, 0, 0)), device="cuda",
+                         buffers=a.pub_buffers)
     named = tensors(a.size, a.tensor_mb, "cuda")
     torch.cuda.synchronize()
     for r in range(rounds):
@@ -89,6 +90,19 @@ def connex_receiver(a, reg_url, idx, dev, q_ready, q_res, rounds):
         q_res.put({"idx": idx, "round": r, "t_end": time.time(), **st})
 
 
+def _get(q, proc, timeout=600):
+    """q.get that fails fast if the trainer process died (e.g. CUDA OOM)."""
+    end = time.time() + timeout
+    while True:
+        try:
+            return q.get(timeout=min(1.0, max(0.0, end - time.time())))
+        except Exception:
+            if not proc.is_alive():
+                raise RuntimeError(f"trainer exited with code {proc.exitcode}")
+            if time.time() >= end:
+                raise
+
+
 def run_connex(a, gpus):
     from connex.rl import RegistryServer, WeightRegistry
     ctx = mp.get_context("spawn")
@@ -104,9 +118,28 @@ def run_connex(a, gpus):
         p.start()
     n = len(rx)
     results = []
+    try:
+        _rounds(a, n, rx, tr, q_t, q_ready, q_res, results)
+    except Exception:
+        for p in [tr] + rx:
+            if p.is_alive():
+                p.kill()
+        srv.close()
+        raise
+    q_t.put("exit")
+    tr.join(60)
+    for p in rx:
+        p.join(30)
+        if p.is_alive():
+            p.kill()
+    srv.close()
+    return results
+
+
+def _rounds(a, n, rx, tr, q_t, q_ready, q_res, results):
     for r in range(a.rounds):
         for _ in range(n):
-            q_ready.get(timeout=600)
+            _get(q_ready, tr)
         t0 = time.time()
         q_t.put("go")
         got, killed = [], None
@@ -119,24 +152,17 @@ def run_connex(a, gpus):
                     rx[1].kill()
                     killed = 1
                     continue
-            got.append(q_res.get(timeout=600))
+            got.append(_get(q_res, tr))
         t_end = max(g["t_end"] for g in got)
         res = {"mode": "connex", "size": a.size, "receivers": n, "round": r,
                "total_s": t_end - t0, "per_receiver_s": sorted(g["pull_s"] for g in got),
                "sources": {g["idx"]: g["sources"] for g in got},
                "source_failures": sum(g["source_failures"] for g in got),
+               "cuda_ipc": {g["idx"]: g.get("cuda_ipc") for g in got},
                "killed": killed, "gbytes": got[0]["bytes"] / 1e9}
         results.append(res)
         print(json.dumps(res), flush=True)
         q_t.put("done")
-    q_t.put("exit")
-    tr.join(60)
-    for p in rx:
-        p.join(30)
-        if p.is_alive():
-            p.kill()
-    srv.close()
-    return results
 
 
 # -- nccl -------------------------------------------------------------------

@@ -24,6 +24,16 @@ Numbers: [`results.md`](results.md#8-rl-weight-sync).
 Transports: `connex-rs` (RDMA/GPUDirect, default) and `local` (in-process,
 for tests). The registry client never uses `HTTP(S)_PROXY`.
 
+Same host: when the source and the reader run on one host and their GPUs
+can peer, the reader copies the source's arena GPU to GPU through a CUDA
+IPC handle that the source publishes with its version, instead of reading
+it through the NIC. The handle is opened for one pull and closed right
+after, so a reader never keeps a dead source's GPU memory allocated (the
+reason UCX's own `cuda_ipc` stays off). If opening or copying fails, the
+reader falls back to the RDMA read of the same source and stops trying IPC
+with it. `CONNEX_RL_CUDA_IPC=0` turns this off; host arenas
+(`CONNEX_RL_ARENA=host`) always read over RDMA.
+
 ## vLLM
 
 Requires a vLLM with the pluggable weight-transfer API

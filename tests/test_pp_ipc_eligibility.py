@@ -5,7 +5,7 @@ import json
 
 import pytest
 
-link = pytest.importorskip("connex.adapters.vllm.pp.link")
+link = pytest.importorskip("connex.cudaipc")
 
 
 @pytest.fixture
@@ -74,5 +74,5 @@ def test_publish_gpu_writes_own_uuid(gpudir):
     import torch
 
     link.publish_gpu(A, torch.device("cuda", 0))
-    gpu, seen = link._gpu_info(A)
+    gpu, seen, _p2p = link._gpu_info(A)
     assert gpu == str(torch.cuda.get_device_properties(0).uuid) and gpu in seen

@@ -12,6 +12,13 @@ trainer always holds ``v``, so a pull completes as long as the trainer is
 alive. After the last chunk the subscriber hands the arena to ``apply``
 (the engine's ``load_weights``) in one call, then registers as a holder of
 ``v`` so later pullers can read from it (tree fan-out).
+
+Same host: a source whose arena is GPU memory also publishes its CUDA IPC
+handle. A reader on the same host that can open it (``connex.cudaipc.ipc_ok``)
+copies GPU to GPU (NVLink or PCIe peer-to-peer) instead of going through the
+NIC, and closes the mapping right after the pull, so a dead source's memory
+is held at most for one pull. Any failure there falls back to the RDMA read
+of the same source. ``CONNEX_RL_CUDA_IPC=0`` always reads over RDMA.
 """
 import logging
 import os
@@ -27,6 +34,40 @@ from .weights import WeightManifest, pack_into, unpack
 log = logging.getLogger("connex.rl")
 
 DEFAULT_CHUNK = 64 << 20
+CUDA_IPC = os.environ.get("CONNEX_RL_CUDA_IPC", "1").lower() not in ("0", "false", "no")
+
+
+class _IpcExports:
+    """CUDA IPC handles of this process's arenas, exported once per
+    allocation, plus this endpoint's GPU identity file for ipc_ok()."""
+
+    def __init__(self, url):
+        self.url = url
+        self.published = False
+        self.cache = {}     # (data_ptr, nbytes) -> info
+
+    def identity(self, device):
+        # only for a GPU arena: a host-arena (or CPU) member stays on RDMA and
+        # must not create a CUDA context just for this
+        if self.published or not CUDA_IPC or device.type != "cuda":
+            return
+        from connex.cudaipc import publish_gpu
+
+        publish_gpu(self.url, device)
+        self.published = True
+
+    def export(self, t):
+        if not (CUDA_IPC and t is not None and t.is_cuda):
+            return None
+        self.identity(t.device)
+        k = (t.data_ptr(), t.numel())
+        if k not in self.cache:
+            from connex.cudaipc import export_handle
+
+            if len(self.cache) > 8:
+                self.cache.clear()
+            self.cache[k] = export_handle(t)
+        return self.cache[k]
 
 
 def _stream_sync(t, devices=()):
@@ -63,6 +104,7 @@ class WeightPublisher:
         self.manifest = None
         self.version = 0
         self.idle_timeout = idle_timeout
+        self.ipc = _IpcExports(transport.url)
 
     def publish(self, named, version=None):
         """``named``: list of (name, tensor). Returns the new version."""
@@ -96,7 +138,11 @@ class WeightPublisher:
         # the packed bytes must be in the arena before readers are told
         _stream_sync(a, {x.device for _, x in named if x.is_cuda})
         self.arenas[slot][1] = v
-        self.reg.publish(version=v, manifest=m.to_dict(), url=self.t.url, addr=a.data_ptr())
+        pub = dict(version=v, manifest=m.to_dict(), url=self.t.url, addr=a.data_ptr())
+        ipc = self.ipc.export(a)
+        if ipc is not None:     # only then: an older registry has no `ipc`
+            pub["ipc"] = ipc
+        self.reg.publish(**pub)
         self.version, self.manifest = v, m
         return v
 
@@ -129,6 +175,8 @@ class WeightSubscriber:
         self.manifest = None
         self.version = None
         self.stats = {}
+        self.ipc = _IpcExports(transport.url)
+        self.ipc.identity(self.device)
         self.reg.join(member=member, url=transport.url)
         self._stop = threading.Event()
         if heartbeat_s:
@@ -175,7 +223,8 @@ class WeightSubscriber:
             raise RuntimeError(f"v{version}: sources kept changing during the read")
         self.manifest = m
         self.stats = {"version": version, "bytes": m.total, "pull_s": time.perf_counter() - t0,
-                      "sources": sources, "source_failures": failures}
+                      "sources": sources, "source_failures": failures,
+                      "cuda_ipc": self._via_ipc}
         return m
 
     def _release(self, version, source):
@@ -195,6 +244,7 @@ class WeightSubscriber:
             _stream_sync(self.arena)
             self.t.register(self.arena)
         offs = list(range(0, m.total, self.chunk))
+        self._via_ipc = False
         stale = False
         failures, bad, sources = 0, set(), []
         src = None
@@ -206,6 +256,10 @@ class WeightSubscriber:
                     if src is None:
                         raise RuntimeError(f"no source holds version {version}")
                     sources.append(src["member"])
+                    if self._ipc_usable(src) and self._read_ipc(src, offs[i], m.total):
+                        self._via_ipc = True
+                        i = len(offs)
+                        break
                 rolling = hasattr(self.t, "read_window")
                 ops = [(src["addr"] + off, off, min(self.chunk, m.total - off))
                        for off in (offs[i:] if rolling else offs[i:i + self.window])]
@@ -241,6 +295,45 @@ class WeightSubscriber:
             stale |= self._release(version, src["member"])
         return stale, failures, sources
 
+    _via_ipc = False
+
+    def _ipc_usable(self, src):
+        if not (CUDA_IPC and src.get("ipc") and self.arena is not None and self.arena.is_cuda):
+            return False
+        if src["member"] in self._no_ipc:
+            return False
+        from connex.cudaipc import _ipc_ok_cached
+
+        return _ipc_ok_cached(self.t.url, src["url"])
+
+    _no_ipc: set = frozenset()
+
+    def _read_ipc(self, src, start, end):
+        """Copy bytes [start, end) of ``src``'s arena over CUDA IPC. False on
+        any failure (the caller reads the same source over RDMA instead)."""
+        from connex.cudaipc import open_handle
+
+        dev = self.arena.device
+        remote = None
+        try:
+            remote = open_handle(src["ipc"], dev)
+            if remote.numel() < end:
+                raise ValueError(f"source arena has {remote.numel()} bytes, need {end}")
+            stream = torch.cuda.Stream(dev)
+            # the arena's previous users (caching allocator) come first
+            stream.wait_stream(torch.cuda.current_stream(dev))
+            with torch.cuda.stream(stream):
+                self.arena[start:end].copy_(remote[start:end], non_blocking=True)
+            stream.synchronize()
+            return True
+        except Exception as e:  # noqa: BLE001
+            log.warning("%s: CUDA IPC read from %s failed (%s); reading it over RDMA",
+                        self.member, src["member"], e)
+            self._no_ipc = set(self._no_ipc) | {src["member"]}
+            return False
+        finally:
+            del remote     # closes the mapping once torch drops its last reference
+
     def tensors(self):
         return unpack(self.arena, self.manifest)
 
@@ -249,8 +342,12 @@ class WeightSubscriber:
         this member does not relay: then its arena is freed)."""
         self.version = version
         if self.relay:
-            self.reg.done(version=version, member=self.member, url=self.t.url,
-                          addr=self.arena.data_ptr())
+            done = dict(version=version, member=self.member, url=self.t.url,
+                        addr=self.arena.data_ptr())
+            ipc = self.ipc.export(self.arena)
+            if ipc is not None:
+                done["ipc"] = ipc
+            self.reg.done(**done)
             return
         self.reg.done(version=version, member=self.member, url=self.t.url, addr=0, hold=False)
         self.t.unregister(self.arena)

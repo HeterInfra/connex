@@ -396,10 +396,34 @@ rounds without a failure); receiver 3 read from receiver 2 in 0.42 s. Round 2
 ran with the two survivors. No receiver waited on the dead one; the registry
 expired it after its heartbeat TTL (3 s).
 
-**On one node, NCCL is faster.** Same host, trainer and two receivers on
-three A40s without NVLink, 0.99 GB: chunked NCCL broadcast 0.051 s, Connex
-0.21 s. NCCL moves the bytes over the PCIe peer path; connex-rs reads go
-through the NIC. End to end through vLLM's weight-transfer API
+**On one node, NCCL is still faster; CUDA IPC closes part of the gap.**
+Same host, trainer and receivers on A40s without NVLink
+(`weight_sync_bench.py local`, trainer on GPU1, receivers on GPU2 and GPU3
+across the CPU socket boundary, one publisher buffer, 5 rounds, warm mean
+with [min-max]). Before CUDA IPC, connex-rs reads went through the NIC even
+on one host. Allowing UCX's own `cuda_ipc` (`CONNEX_RS_CUDA_IPC=1`) did not
+change the times: UCX did not use it for these reads. Connex's CUDA IPC path
+(the default, `CONNEX_RL_CUDA_IPC=1`) copies GPU to GPU:
+
+| weights | receivers | Connex over the NIC | Connex CUDA IPC | NCCL broadcast |
+|---|---|---|---|---|
+| 0.99 GB | 2 | 0.211 s [0.208-0.218] | 0.122 s [0.118-0.128] | 0.051 s [0.051-0.051] |
+| 3.09 GB | 2 | 0.635 s [0.632-0.641] | 0.361 s [0.355-0.372] | 0.161 s [0.161-0.161] |
+| 16.06 GB | 2 | 3.248 s [3.245-3.251] | 1.815 s [1.805-1.844] | 0.834 s [0.833-0.834] |
+| 0.99 GB | 1 | | 0.065 s [0.064-0.065] | 0.045 s [0.045-0.045] |
+| 16.06 GB | 1 | | 0.942 s [0.937-0.955] | 0.725 s [0.725-0.725] |
+
+The remaining gap has two parts. With two receivers, both copy out of the
+trainer's GPU at once and share its PCIe link, so the time doubles, while
+NCCL forwards along a chain; this is the missing chunk-level relay (see
+[`rl.md`](rl.md#limits)). Per link, the copy engine moves 18.5 GB/s from GPU1
+to GPU2 (26.3 GB/s to GPU0 behind the same switch) whether the copy is
+chunked, split over streams, or issued from either side; NCCL's kernels
+reach about 22 GB/s on the same pair. The source's memory is released when
+it exits even while a receiver is alive: the receiver closes the mapping
+after each pull.
+
+End to end through vLLM's weight-transfer API
 (`benchmarks/rl/vllm_update_bench.py`, vLLM 0.32.0, one engine, trainer on
 another GPU of the same host, `send_weights()` = start + transfer + load +
 finish, 5 rounds after a warm-up):
