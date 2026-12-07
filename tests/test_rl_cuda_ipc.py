@@ -53,10 +53,10 @@ def test_ipc_path_used_when_usable(monkeypatch):
     src_arena = pub.arenas[0][0]
     copied = []
 
-    def fake_ipc(self, src, start, end):
+    def fake_ipc(self, src, start, end, up=None, prog=None):
         self.arena[start:end].copy_(src_arena[start:end])
         copied.append((src["member"], start, end))
-        return True
+        return end
 
     monkeypatch.setattr(S.WeightSubscriber, "_ipc_usable", lambda self, src: True)
     monkeypatch.setattr(S.WeightSubscriber, "_read_ipc", fake_ipc)
@@ -70,11 +70,30 @@ def test_ipc_failure_falls_back_to_rdma_of_the_same_source(monkeypatch):
     reg, pub, sub = _setup()
     v = pub.publish(named(1))
     monkeypatch.setattr(S.WeightSubscriber, "_ipc_usable", lambda self, src: True)
-    monkeypatch.setattr(S.WeightSubscriber, "_read_ipc", lambda self, src, a, b: False)
+    monkeypatch.setattr(S.WeightSubscriber, "_read_ipc", lambda self, src, a, b, up=None, prog=None: a)
     sub.sync(lambda it: None)
     check(sub, v)
     assert sub.t.reads > 0 and sub.stats["cuda_ipc"] is False
     assert sub.stats["sources"] == ["trainer"] and sub.stats["source_failures"] == 0
+
+
+def test_ipc_failure_midway_continues_over_rdma_from_there(monkeypatch):
+    reg, pub, sub = _setup()
+    v = pub.publish(named(1))
+    src_arena = pub.arenas[0][0]
+    half = sub.chunk
+
+    def half_ipc(self, src, start, end, up=None, prog=None):
+        self.arena[start:half].copy_(src_arena[start:half])
+        return half
+
+    monkeypatch.setattr(S.WeightSubscriber, "_ipc_usable", lambda self, src: True)
+    monkeypatch.setattr(S.WeightSubscriber, "_read_ipc", half_ipc)
+    sub.sync(lambda it: None)
+    check(sub, v)
+    total = pub.manifest.total
+    assert sub.t.reads == len(range(half, total, sub.chunk))
+    assert sub.stats["cuda_ipc"] is False
 
 
 def test_open_failure_is_caught_and_remembered(monkeypatch):
@@ -88,7 +107,7 @@ def test_open_failure_is_caught_and_remembered(monkeypatch):
         raise RuntimeError("invalid resource handle")
 
     monkeypatch.setattr(C, "open_handle", boom)
-    assert sub._read_ipc({"member": "trainer", "ipc": {"share": []}}, 0, 16) is False
+    assert sub._read_ipc({"member": "trainer", "ipc": {"share": []}}, 0, 16) == 0
     assert "trainer" in sub._no_ipc
 
 

@@ -159,6 +159,7 @@ def _rounds(a, n, rx, tr, q_t, q_ready, q_res, results):
                "sources": {g["idx"]: g["sources"] for g in got},
                "source_failures": sum(g["source_failures"] for g in got),
                "cuda_ipc": {g["idx"]: g.get("cuda_ipc") for g in got},
+               "chained": {g["idx"]: g.get("chained") for g in got},
                "killed": killed, "gbytes": got[0]["bytes"] / 1e9}
         results.append(res)
         print(json.dumps(res), flush=True)

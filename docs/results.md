@@ -413,15 +413,41 @@ change the times: UCX did not use it for these reads. Connex's CUDA IPC path
 | 0.99 GB | 1 | | 0.065 s [0.064-0.065] | 0.045 s [0.045-0.045] |
 | 16.06 GB | 1 | | 0.942 s [0.937-0.955] | 0.725 s [0.725-0.725] |
 
-The remaining gap has two parts. With two receivers, both copy out of the
-trainer's GPU at once and share its PCIe link, so the time doubles, while
-NCCL forwards along a chain; this is the missing chunk-level relay (see
-[`rl.md`](rl.md#limits)). Per link, the copy engine moves 18.5 GB/s from GPU1
-to GPU2 (26.3 GB/s to GPU0 behind the same switch) whether the copy is
-chunked, split over streams, or issued from either side; NCCL's kernels
-reach about 22 GB/s on the same pair. The source's memory is released when
-it exits even while a receiver is alive: the receiver closes the mapping
-after each pull.
+Without relay, two receivers both copy out of the trainer's GPU at once and
+share its PCIe link, so the time doubles, while NCCL forwards along a chain.
+Per link, the copy engine moves 18.5 GB/s from GPU1 to GPU2 (26.3 GB/s to
+GPU0 behind the same switch) whether the copy is chunked, split over
+streams, or issued from either side; NCCL's kernels reach about 22 GB/s on
+the same pair. The source's memory is released when it exits even while a
+receiver is alive: the receiver closes the mapping after each pull.
+
+**Chunk relay** (default, `CONNEX_RL_CHAIN=1`; [`rl.md`](rl.md)): receivers
+that start together read from a receiver that is still filling instead of
+all reading the trainer. Another A40 host of the same kind (GPU0-1 and
+GPU2-3 each behind one PCIe switch, one pair per socket), trainer on GPU1,
+CUDA IPC on, one publisher buffer, 5 rounds, warm mean [min-max]:
+
+| weights | receivers | relay off | relay on | NCCL broadcast |
+|---|---|---|---|---|
+| 0.99 GB | 2 (GPU2, GPU3) | 0.129 s [0.127-0.131] | 0.084 s [0.082-0.086] | 0.052 s [0.051-0.053] |
+| 3.09 GB | 2 | 0.366 s [0.365-0.367] | 0.206 s [0.204-0.210] | 0.160 s [0.160-0.160] |
+| 16.06 GB | 2 | 1.816 s [1.811-1.823] | 0.959 s [0.957-0.961] | 0.832 s [0.832-0.832] |
+| 16.06 GB | 3 (GPU2, GPU3, GPU0) | | 1.07-2.26 s by round | 0.831 s [0.831-0.832] |
+
+With two receivers the second finishes about 10 ms after the first. With
+three, the time depends on the order in which they start: 1.07 s when the
+chain crosses the socket link once (GPU1 -> GPU0 -> GPU3 -> GPU2), 2.2 s
+when it crosses three times, twice in the same direction (GPU1 -> GPU3 ->
+GPU0 -> GPU2); see [`rl.md`](rl.md#limits). The three-receiver run without
+relay was not measured. Relaying over RDMA on one host gives nothing
+(16.06 GB: 3.30 s vs 3.25 s): every hop goes through the same NIC.
+
+Across hosts (`weight_sync_bench.py dist`, trainer on an A100 node, two
+receivers on two A40s of one other node, 100 Gb InfiniBand, warm mean of 4
+rounds): 3.09 GB 0.541 s without relay, 0.456 s with relay (NCCL over IPoIB
+1.41 s); 16.06 GB 2.75 s -> 2.26 s. With relay the first receiver reads the
+trainer over RDMA and the second copies from it over CUDA IPC, so the
+trainer's NIC carries the model once.
 
 End to end through vLLM's weight-transfer API
 (`benchmarks/rl/vllm_update_bench.py`, vLLM 0.32.0, one engine, trainer on

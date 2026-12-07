@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- RL weight sync: chunk relay. Readers that start pulling together form a chain behind the trainer,
+  each reading chunks from a reader that is still receiving, instead of all reading the trainer, so
+  the trainer sends the model once. Same A40 host, 16.06 GB, two receivers: 1.82 s -> 0.96 s (NCCL
+  broadcast 0.83 s); across hosts (trainer on one node, two receivers on another) 2.75 s -> 2.26 s.
+  The registry prefers the closest free source (host, then PCIe path) and refuses loops; a reader
+  whose upstream fails, leaves or stalls (`CONNEX_RL_CHAIN_STALL_S`, 30 s) continues elsewhere from
+  where it stopped. `CONNEX_RL_CHAIN=0` keeps the old tree. Older subscribers and registries keep
+  working (no relay between them).
 - RL weight sync: when the source and the reader share a host and their GPUs can peer, the reader
   copies the source's arena GPU to GPU through a CUDA IPC handle published with the version, instead of
   reading it through the NIC. 1.75-1.8x faster on one A40 host (16.06 GB, two receivers: 3.25 s ->

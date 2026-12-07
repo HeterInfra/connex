@@ -142,6 +142,8 @@ the fork's extensions fail to load `libcudart`.
 | `CONNEX_RL_TRANSPORT` | `connex-rs` | data plane: `connex-rs` (RDMA/GPUDirect) or `local` (in-process, tests) |
 | `CONNEX_RL_ARENA` | `device` | where a subscriber keeps the pulled copy: `device` (GPU) or `host` (pinned host memory, no second full copy in GPU memory) |
 | `CONNEX_RL_RELAY` | `1` | serve a finished copy to later pullers; `0` frees the arena after apply |
+| `CONNEX_RL_CHAIN` | `1` | registry side: readers that start together form a chain, each reading chunks from a reader still receiving, so the trainer sends the model once; `0`: every reader reads a full copy (the trainer or a finished peer) |
+| `CONNEX_RL_CHAIN_STALL_S` | `30` | a reader drops a still-receiving upstream that made no progress for this long and continues elsewhere |
 | `CONNEX_RL_CUDA_IPC` | `1` | when source and reader share a host and their GPUs can peer, copy GPU to GPU through a CUDA IPC handle instead of reading over the NIC. The mapping is closed right after each pull, so a dead source's memory is not kept alive; any IPC failure falls back to the RDMA read of the same source. `0`: always RDMA. Host arenas always use RDMA |
 
 ### Engine patches (`integrations/vllm/patches`, applied at image build)

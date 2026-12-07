@@ -88,15 +88,22 @@ class LocalTransport:
         for dst, ops in batches:
             self.read_batch(remote_url, ops, dst, timeout_ms)
 
-    def read_window(self, remote_url, ops, dst, window=16, timeout_ms=None):
+    def read_window(self, remote_url, ops, dst, window=16, timeout_ms=None,
+                    gate=None, on_done=None):
         """Read ``ops`` in order; on failure ``TransferError.done`` is the
-        number of leading ops that completed."""
+        number of leading ops that completed. ``gate(op, block)`` and
+        ``on_done(k)`` as in ``ConnexRsTransport.read_window``."""
         for k, (remote_addr, dst_off, length) in enumerate(ops):
             try:
+                if gate is not None:
+                    while not gate(ops[k], True):
+                        pass
                 self.read(remote_url, remote_addr, dst, dst_off, length, timeout_ms)
             except TransferError as e:
                 e.done = k
                 raise
+            if on_done is not None:
+                on_done(k + 1)
 
     def kill(self):
         """Simulate process death: further reads from this url fail."""
@@ -190,27 +197,40 @@ class ConnexRsTransport:
         self.reads += len(ops)
         self.bytes += sum(o[2] for o in ops)
 
-    def read_window(self, remote_url, ops, dst, window=16, timeout_ms=None):
+    def read_window(self, remote_url, ops, dst, window=16, timeout_ms=None,
+                    gate=None, on_done=None):
         """Read ``ops`` [(remote_addr, dst_off, len)] with up to ``window``
         reads in flight, posting the next one as the oldest completes (no
         idle link between batches, unlike ``read_batch`` in a loop). On
         failure raises TransferError whose ``done`` is the number of
         leading ops that completed (reads are idempotent: the caller goes
-        on from there, elsewhere)."""
+        on from there, elsewhere).
+
+        ``gate(op, block)``: the source is itself still receiving; True when
+        it holds ``op``'s bytes. Called before posting each op, with
+        ``block`` set when nothing is in flight (it may then wait a while;
+        it raises TransferError if the source is gone). ``on_done(k)``:
+        the first ``k`` ops have completed (in order)."""
         base = dst.data_ptr()
         to = timeout_ms or self.timeout_ms
         inflight, err, done, nxt = [], None, 0, 0
         while (nxt < len(ops) or inflight) and err is None:
             try:
                 while nxt < len(ops) and len(inflight) < window:
+                    if gate is not None and not gate(ops[nxt], not inflight):
+                        break
                     remote_addr, dst_off, length = ops[nxt]
                     inflight.append(self.e.get_async(remote_url, base + dst_off, remote_addr,
                                                      length, to))
                     nxt += 1
+                if not inflight:
+                    continue        # gate: the source does not have the next op yet
                 if not inflight[0].wait(to + 1000):
                     raise TimeoutError("read timed out")
                 inflight.pop(0)
                 done += 1
+                if on_done is not None:
+                    on_done(done)
             except Exception as ex:  # noqa: BLE001
                 err = ex
         for h in inflight:          # let posted reads finish before the caller reuses dst

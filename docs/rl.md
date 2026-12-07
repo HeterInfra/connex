@@ -34,6 +34,20 @@ reader falls back to the RDMA read of the same source and stops trying IPC
 with it. `CONNEX_RL_CUDA_IPC=0` turns this off; host arenas
 (`CONNEX_RL_ARENA=host`) always read over RDMA.
 
+Chunk relay: a reader that starts pulling registers as a partial holder and
+reports, after every chunk (RDMA) or 256 MB segment (CUDA IPC), how many
+leading bytes it has. When readers start together, the first reads from the
+trainer and each next one reads from a reader still filling, a chunk once
+its upstream has it, so the trainer sends the model once instead of once per
+reader. A partial holder serves one reader, never one of its own upstreams;
+among the free trainer and free partial holders the registry picks the one
+closest to the reader (host, then PCIe path from sysfs) and leaves the
+trainer to a reader nearer to it. If the upstream fails, leaves, or makes no
+progress for `CONNEX_RL_CHAIN_STALL_S` (30 s), the reader reports it and
+continues from where it stopped with another source; if an upstream restarts
+its read, readers behind it are told their bytes are stale and read again.
+`CONNEX_RL_CHAIN=0` (read by the registry) keeps the plain tree.
+
 ## vLLM
 
 Requires a vLLM with the pluggable weight-transfer API
@@ -115,6 +129,10 @@ and Llama-3-8B. `local` runs on one host; `dist` runs one process per host
 * The registry is one process holding soft state; not replicated.
 * Rollouts aborted for an update restart at the new version (no per-token
   version spans).
-* Fan-out is per finished copy: when all engines start pulling at once,
-  they all read from the trainer; peers serve only engines that start
-  later. Chunk-level relaying is not implemented.
+* Chunk relay order follows arrival. On a two-socket host with three or
+  more readers, the first reader to ask takes the trainer even if it sits
+  on the other socket, and the chain can then cross the socket link more
+  than once (8B, 3 readers: 1.07 s with one crossing, 2.2 s with three).
+  The locality preference only helps readers that register together; a
+  reader does not yet hand the trainer over to a nearer one that arrives
+  later.

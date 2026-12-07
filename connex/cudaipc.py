@@ -139,3 +139,34 @@ def open_handle(info: dict, device: torch.device) -> torch.Tensor:
     storage = torch.UntypedStorage._new_shared_cuda(*args)
     t = torch.empty(0, dtype=torch.uint8, device=device).set_(storage, 0, (storage.nbytes(),))
     return t[:int(info["nbytes"])]
+
+
+def gpu_place(device) -> list:
+    """Where ``device`` sits in the host's PCIe tree: the sysfs path of its
+    PCI function split into components (root complex, bridges/switch ports,
+    device). Two GPUs share a longer prefix the closer they are (same PCIe
+    switch > same root complex/socket > other socket). [] if unknown."""
+    try:
+        if device is None or getattr(device, "type", None) != "cuda":
+            return []
+        idx = device.index if device.index is not None else torch.cuda.current_device()
+        p = torch.cuda.get_device_properties(idx)
+        bdf = f"{p.pci_domain_id:04x}:{p.pci_bus_id:02x}:{p.pci_device_id:02x}.0"
+        path = os.path.realpath(f"/sys/bus/pci/devices/{bdf}")
+        comps = [c for c in path.split("/") if c.startswith("pci") or c.count(":") == 2]
+        return comps if comps and comps[-1] == bdf else []
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def closeness(a, b) -> int:
+    """Length of the common prefix of two places (see ``gpu_place``; the
+    first component is the host)."""
+    if not a or not b:
+        return 0
+    n = 0
+    for x, y in zip(a, b):
+        if x != y:
+            break
+        n += 1
+    return n

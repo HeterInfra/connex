@@ -8,27 +8,53 @@ subscriber a source with spare fan-out, which turns the broadcast into a
 tree that grows as members finish: the trainer serves the first ``fanout``
 readers, each finished reader serves ``fanout`` more, and so on.
 
+Chunk relay (``chain``, default on, env CONNEX_RL_CHAIN=0 turns it off): a
+member that starts pulling registers as a *partial* holder (``begin``) and
+reports how many leading bytes it has (``progress``). A reader that would
+otherwise share a source with another reader is put behind a partial holder
+nobody reads from yet, and reads each chunk once that holder has it
+(``wait_progress``). All readers starting at once then form a chain behind
+the trainer, so the trainer sends the model once, not once per reader. A
+partial holder serves one reader; it never serves one of its own upstream
+sources (no cycles).
+
 ``WeightRegistry`` is the in-process object; ``RegistryServer`` serves it
 over HTTP/JSON (stdlib only, so it also works inside engine worker
 processes) and ``RegistryClient`` has the same methods.
 """
 import json
+import os
 import threading
 import time
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+
+def closeness(a, b):
+    """Common prefix length of two places ([host, PCIe path...])."""
+    n = 0
+    for x, y in zip(a or (), b or ()):
+        if x != y:
+            break
+        n += 1
+    return n
+
 PUBLISHER = "trainer"
 
 
 class WeightRegistry:
-    def __init__(self, fanout=2, member_ttl_s=10.0):
+    def __init__(self, fanout=2, member_ttl_s=10.0, chain=None):
         self.fanout = fanout
+        if chain is None:
+            chain = os.environ.get("CONNEX_RL_CHAIN", "1").lower() not in ("0", "false", "no")
+        self.chain = chain
         self.ttl = member_ttl_s
         self.lock = threading.Lock()
         self.cv = threading.Condition(self.lock)
         self.latest = None          # {"version", "manifest"}
-        self.holders = {}           # version -> {member: {"url","addr","load","publisher","ipc"}}
+        # version -> {member: {"url","addr","load","publisher","ipc","upto"}};
+        # "upto" is None for a full copy, else the bytes a partial holder has
+        self.holders = {}
         self.members = {}           # member -> {"url","version","last_seen"}
         self.events = []            # (t, kind, member, detail) for observability
         self.reading = {}           # reader member -> [(version, source)] it was assigned
@@ -75,13 +101,14 @@ class WeightRegistry:
         return dead
 
     # -- versions ---------------------------------------------------------------
-    def publish(self, version, manifest, url, addr, ipc=None):
+    def publish(self, version, manifest, url, addr, ipc=None, place=None):
         with self.cv:
             if self.latest and version <= self.latest["version"]:
                 raise ValueError(f"version {version} <= latest {self.latest['version']}")
             self.latest = {"version": version, "manifest": manifest}
             self.holders[version] = {PUBLISHER: {"url": url, "addr": addr, "load": 0,
-                                                 "publisher": True, "ipc": ipc}}
+                                                 "publisher": True, "ipc": ipc, "upto": None,
+                                                 "place": place}}
             for v in [v for v in self.holders if v < version - 1]:
                 del self.holders[v]
             self._ev("publish", PUBLISHER, version)
@@ -95,25 +122,103 @@ class WeightRegistry:
                                  timeout=timeout)
             return self.latest
 
-    def assign(self, version, member, exclude=()):
-        """Pick a source for ``member`` to read ``version`` from."""
+    def assign(self, version, member, exclude=(), place=None):
+        """Pick a source for ``member`` to read ``version`` from. ``place``:
+        where the reader sits (``connex.cudaipc.gpu_place`` behind its host)."""
         with self.lock:
             hs = {m: h for m, h in self.holders.get(version, {}).items()
                   if m != member and m not in exclude}
-            if not hs:
+            full = {m: h for m, h in hs.items() if h.get("upto") is None}
+            # partial holders: one reader each, never one of our own upstreams
+            part = {m: h for m, h in hs.items()
+                    if h.get("upto") is not None and h["load"] == 0
+                    and not self._upstream_of(version, m, member)} if self.chain else {}
+            if not full and not part:
                 return None
-            # prefer peers with spare fan-out (keeps load off the trainer), then
-            # the least loaded; the publisher only when it has spare fan-out too
+            # 0: a peer with a full copy and spare fan-out (keeps load off the
+            #    trainer); 1: the trainer while nobody reads from it, or a free
+            #    partial holder (chain behind it rather than share a source),
+            #    whichever is closest to the reader (same PCIe switch > same
+            #    socket > same host); on a tie, a partial holder closer to the
+            #    trainer than the reader is, so the trainer stays free for a
+            #    reader near it, else the trainer; 3: any full copy with spare
+            #    fan-out; 4: the least loaded one
+            tplace = (self.holders.get(version, {}).get(PUBLISHER) or {}).get("place")
+
             def key(item):
                 m, h = item
-                full = h["load"] >= self.fanout
-                return (full, h["load"] if full else 0, h["publisher"], h["load"])
-            m, h = min(hs.items(), key=key)
+                if h.get("upto") is not None:
+                    return (1, -closeness(place, h.get("place")),
+                            -closeness(h.get("place"), tplace), 1, 0)
+                spare = h["load"] < self.fanout
+                if spare and not h["publisher"]:
+                    return (0, h["load"], 0, 0, 0)
+                if h["publisher"] and h["load"] == 0:
+                    near = closeness(place, h.get("place"))
+                    return (1, -near, -near, 0, 0)
+                return (3 if spare else 4, h["load"], 0, 0, 0)
+            m, h = min({**full, **part}.items(), key=key)
             h["load"] += 1
             self.reading.setdefault(member, []).append((version, m))
             # "ipc": the source's CUDA IPC handle (connex.cudaipc), for readers
-            # on the same host; opaque to the registry
-            return {"member": m, "url": h["url"], "addr": h["addr"], "ipc": h.get("ipc")}
+            # on the same host; opaque to the registry. "partial": the source
+            # is still receiving; read a byte only once wait_progress covers it
+            return {"member": m, "url": h["url"], "addr": h["addr"], "ipc": h.get("ipc"),
+                    "partial": h.get("upto") is not None}
+
+    def _upstream_of(self, version, member, target):
+        """True if ``target`` is (transitively) a source ``member`` reads
+        ``version`` from: chaining ``target`` behind ``member`` would loop."""
+        seen, todo = set(), [member]
+        while todo:
+            x = todo.pop()
+            if x == target:
+                return True
+            if x in seen:
+                continue
+            seen.add(x)
+            todo += [src for v, src in self.reading.get(x, []) if v == version]
+        return False
+
+    # -- chunk relay ------------------------------------------------------------
+    def begin(self, version, member, url, addr, ipc=None, place=None):
+        """``member`` starts (or restarts) receiving ``version`` into the
+        arena at ``addr`` and will serve its leading bytes as they land.
+        Readers already on an earlier attempt are told their read is stale."""
+        with self.cv:
+            hs = self.holders.get(version)
+            if hs is None or not self.chain:
+                return {"ok": False}
+            old = hs.get(member)
+            if old is not None and old["load"]:
+                self._invalidate(version, member)
+            hs[member] = {"url": url, "addr": addr, "load": old["load"] if old else 0,
+                          "publisher": False, "ipc": ipc, "upto": 0, "place": place}
+            self.cv.notify_all()
+            return {"ok": True}
+
+    def progress(self, version, member, upto):
+        with self.cv:
+            h = self.holders.get(version, {}).get(member)
+            if h is not None and h.get("upto") is not None and upto > h["upto"]:
+                h["upto"] = upto
+                self.cv.notify_all()
+            return {"ok": h is not None}
+
+    def wait_progress(self, version, source, beyond, timeout=2.0):
+        """Wait (bounded) until ``source`` holds more than ``beyond`` bytes
+        of ``version``. Returns {"upto": n} (None: full copy) or
+        {"gone": True} once it stopped serving (failed, left, retracted)."""
+        def state():
+            h = self.holders.get(version, {}).get(source)
+            if h is None:
+                return {"gone": True}
+            if h.get("upto") is None or h["upto"] > beyond:
+                return {"upto": h.get("upto")}
+            return None
+        with self.cv:
+            self.cv.wait_for(lambda: state() is not None, timeout=timeout)
+            return state() or {"upto": self.holders[version][source]["upto"]}
 
     def _release(self, version, source):
         h = self.holders.get(version, {}).get(source)
@@ -181,7 +286,7 @@ class WeightRegistry:
                 self.holders.get(version, {}).pop(member, None)
             return {"ok": bool(ok)}
 
-    def done(self, version, member, url, addr, hold=True, ipc=None):
+    def done(self, version, member, url, addr, hold=True, ipc=None, place=None):
         """``member`` has applied ``version``; with ``hold`` it keeps a full
         copy and serves it."""
         with self.cv:
@@ -189,8 +294,13 @@ class WeightRegistry:
                 self.members[member] = {"url": url, "version": None, "last_seen": time.time()}
             self.members[member].update(version=version, last_seen=time.time())
             if hold and version in self.holders:
-                self.holders[version][member] = {"url": url, "addr": addr, "load": 0,
-                                                 "publisher": False, "ipc": ipc}
+                old = self.holders[version].get(member)    # a partial copy may have readers
+                self.holders[version][member] = {"url": url, "addr": addr,
+                                                 "load": old["load"] if old else 0,
+                                                 "publisher": False, "ipc": ipc, "upto": None,
+                                                 "place": place or (old or {}).get("place")}
+            elif version in self.holders:
+                self.holders[version].pop(member, None)
             self._ev("applied", member, version)
             self.cv.notify_all()
             return {"ok": True}
@@ -210,7 +320,8 @@ class WeightRegistry:
 
 
 _METHODS = {"join", "heartbeat", "leave", "expire", "publish", "get_latest", "assign",
-            "release", "report_failure", "retract", "wait_idle", "done", "status", "wait_all"}
+            "release", "report_failure", "retract", "wait_idle", "done", "status", "wait_all",
+            "begin", "progress", "wait_progress"}
 
 
 class RegistryServer:
