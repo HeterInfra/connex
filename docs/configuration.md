@@ -69,6 +69,11 @@ or a batch of prompts are only retried before their first token. `GET
 | `MIN_FREE_MIB`, `PREFERRED_GPU`, `PREFERRED_GPU_WAIT_S` | `30000`, unset, `120` | GPU selection tuning |
 | `GPU_MEM_UTIL` | `0.6` | `--gpu-memory-utilization` |
 | `EXTRA_ARGS` | empty | extra vLLM server arguments |
+| `PP_ENGINE` / `CONNEX_PP_ENGINE` | `CONNEX_PP_ENGINE` baked into the image at build (`PP_ENGINE` build arg), else `upstream` | `upstream` (vLLM plugin `connex.adapters.vllm.pp`) or `fork` (legacy external-PP fork) |
+| `CONNEX_PP_SECRET` / `CONNEX_PP_SECRET_FILE` | unset | upstream: shared key (>= 16 bytes, same on every stage) that authenticates the pickled control frames between stages, or a file holding it; without one (and without `CONNEX_PP_AUTH=off`) a stage refuses to start |
+| `CONNEX_PP_SECRET_PATH` | unset | upstream, no secret given: the first stage generates a key at this path (a volume the stages share) and exports it as `CONNEX_PP_SECRET_FILE`; `docker/docker-compose.yml` sets it |
+| `CONNEX_PP_AUTH` | `on` | `off` sends control frames unauthenticated (plain pickle; trusted test networks only) |
+| `CONNEX_IMAGE` | `connex-vllm:dev` | image tag used by the `docker/*.yml` compose files (compose variable, not read by the entrypoint) |
 
 The entrypoint also prepends the pip CUDA runtime (`nvidia/cuda_runtime/lib`)
 to `LD_LIBRARY_PATH`; some base images do not have it on the search path and
@@ -86,6 +91,8 @@ the fork's extensions fail to load `libcudart`.
 | `CONNEX_EPC_HEARTBEAT_TIMEOUT_MS` | `0` (= API timeout) | client heartbeat request timeout |
 | `CONNEXTE_FRONT_ROUTER_API`, `CONNEXTE_FRONT_ROUTER_EVENTS` | derived from `--pipeline-front-router-addr` | explicit router API / event addresses (`FRONT_ROUTER_API`/`FRONT_ROUTER_EVENTS` also accepted) |
 | `PIPELINE_STAGE_IDX`, `PIPELINE_REPLICA_IDX`, `SERVED_MODEL_NAME` | set by the entrypoint | stage identity used for registration |
+| `CONNEX_PP_TP_SIZE` | `1`; the TP patch sets it to the stage's TP size | a ConnexTE stage endpoint registers as shard 0 of a group of this size; the other TP ranks register for liveness, so one dead rank fails the stage |
+| `CONNEX_SESSION_ADMIN_TOKEN` | unset (loopback only) | session router (`connex.agents.session`): bearer token for `POST /sessions/{sid}/migrate` and `/sessions/drain` from non-loopback clients (`--admin-token` overrides) |
 
 ### ConnexTE data plane (`connex.pp`, used by `connexte_communicator.py`)
 
@@ -125,6 +132,55 @@ the fork's extensions fail to load `libcudart`.
 | `CONNEXTE_SWITCH_INTERVAL_S` | `0.0002` | GIL switch interval while the loop runs |
 | `CONNEXTE_PROFILE` / `CONNEXTE_PROFILE_EVERY` | `0` / `64` | per-phase timing logs |
 | `CONNEXTE_TRACE` | empty | directory for per-step send/recv traces |
+| `CONNEX_PP_ZMQ_RAW` | `1` | ZeroMQ fallback sends tensors as raw bytes; `0` sends `torch.save` blobs (older wire format, ~30x slower for small tensors) |
+| `CONNEX_ROUTER_PORT` | `5550 + stage` | SGLang adapter (`connex.adapters.sglang.setup`): local port of the stage's ConnexTE endpoint |
+
+### vLLM plugin stages (`connex.adapters.vllm.pp`, upstream path)
+
+`integrations/vllm/README.md` explains the port layout and the failover
+behaviour these tune.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `CONNEX_PP_STAGES` | required on stage 0 | JSON list, one entry per downstream stage, of its replicas' control addresses `ip:port` (list position = replica index) |
+| `CONNEX_PP_STAGE_NAMES` | unset; `launch_stage.sh` sets it to the unresolved `PP_STAGES` | host names of the same replicas, so stage 0 re-resolves a recreated pod at its new address |
+| `CONNEX_PP_REPLICA` | `0` | this instance's replica index (stage 0: preferred replica of each stage) |
+| `CONNEX_PP_PORT_BASE` | `47000` | port layout base: control = base + 1000·stage + 16·replica, data of TP rank r = control + 1 + r |
+| `CONNEX_PP_DATA_PORT` | `0` (ephemeral) | data port of the stage's TP rank 0 (rank r: + r) |
+| `CONNEX_PP_MODEL_ID` | `cxpp` | model id in the connex-rs endpoint ids; must match on every stage |
+| `CONNEX_PP_STATE_DIR` | `/dev/shm` | where a stage server keeps the stage-0 URLs it re-announces itself to after a restart |
+| `CONNEX_PP_GPU_DIR` | `/dev/shm` | where endpoints publish their GPU identity to decide whether same-host CUDA IPC works (also used by `connex.rl`) |
+| `CONNEX_PP_RING_MB` | `max(64, (PP+1) × largest step)` MiB, where a step is max-batched tokens × hidden size × 2 (hidden + residual) × dtype size | registered GPU buffer per direction for RDMA |
+| `CONNEX_PP_IPC_SLOT_MB` | `0` | lower bound on the per-step slot size used for the ring and CUDA IPC slots |
+| `CONNEX_PP_CHAN_RESERVE_MB` | number of rings × IPC slots × slot size (2 rings on a middle stage, 1 on the first and last) | GPU memory held for push-channel rings until the first one is created; `0` = none |
+| `CONNEX_PP_PROFILE_HOLD` | `1` | hold the link's ring memory while vLLM profiles, so the KV cache is sized around it; `0` = off |
+| `CONNEX_PP_CUDA_IPC` | `1` | same-host stage pairs over CUDA IPC (`0`: RDMA loopback) |
+| `CONNEX_PP_RDMA_PUSH` | `1` | between hosts, the sender's NIC writes the receiver's ring and flag (needs connex-rs >= 0.1.5); `0`: one-sided reads, the receiver waits on the CPU |
+| `CONNEX_PP_REQUIRE_GDR` | `1` | hidden states between hosts need GPUDirect RDMA (`nvidia_peermem`); without it the first such transfer stops the process. `0` skips the check |
+| `CONNEX_PP_PUSH_MARGIN` | `8` | sampled tokens from a new (epoch, sender) use the push channel from this many steps on |
+| `CONNEX_PP_TP_ENDPOINTS` | `1` | with TP > 1, one endpoint per TP rank (`0`: TP rank 0 receives and broadcasts over the TP group) |
+| `CONNEX_PP_SAMPLED_NCCL` | unset | in-process mode only: `1` broadcasts sampled tokens with vLLM's NCCL sibling group instead of the Connex link |
+| `CONNEX_PP_XHOST_STREAM_WAIT` | `0` | between hosts, for messages not on a push channel: let streams wait for data a Python thread releases (can deadlock against GIL-holding device syncs) |
+| `CONNEX_PP_WARM_SPARES` | `1` | connect to spare replicas and open their push channels ahead of a failover |
+| `CONNEX_PP_WARM_TOPP` | `1` | the last stage compiles the top-k/top-p sampling kernels at start |
+| `CONNEX_PP_ASYNC_CTRL` | `1` | stage 0 queues EXEC/SAMPLE control messages and sends them from one thread per downstream replica; `0` sends inline (debugging) |
+| `CONNEX_PP_CTL_QUEUE` | `64` | control messages queued per replica before the engine thread waits |
+| `CONNEX_PP_CONNECT_TIMEOUT_S` | `600` | stage 0 start-up: give up if some stage has no live replica after this long |
+| `CONNEX_PP_SETTLE_S` / `CONNEX_PP_SETTLE_GRACE_S` | `10` / `1` | stage 0 start-up: wait at most this long for every replica to answer, and only the grace once every stage has a live one, so the preferred replica is used |
+| `CONNEX_PP_STEP_TIMEOUT_S` | `60` | backstop for a step without reply: ping, then fail over the stage that does not answer, else the first one behind on the step |
+| `CONNEX_PP_STEP_TIMEOUT_MIN_S` | `10` | once 32 steps came back, the step timeout becomes max(this, 20 × the slowest of the last 512 comparable steps), capped at `CONNEX_PP_STEP_TIMEOUT_S` |
+| `CONNEX_PP_REPLACE_TIMEOUT_S` | `120` | how long stage 0 waits for a live replacement replica |
+| `CONNEX_PP_READ_TIMEOUT_MS` | `10000` | timeout of one RDMA read of hidden states |
+| `CONNEX_PP_CHAIN_ARM_TIMEOUT_MS` | `60000` | a push whose doorbell (the sender's own stream) does not ring in this long fails (hung GPU) |
+| `CONNEX_PP_RING_TIMEOUT_S` | `60` | waiting this long for space in the send ring raises |
+| `CONNEX_PP_RECV_TIMEOUT_S` | `300` | a CPU-side receive whose bytes have not arrived in this long stops the process (longer than step timeout + replacement wait, which release it first) |
+| `CONNEX_PP_SAMPLED_TIMEOUT_S` | `60` | a sampled-token receive released by a host thread that gets no bytes in this long stops the process |
+| `CONNEX_PP_SWITCH_INTERVAL_US` | `0` (Python default, 5 ms) | process-wide GIL switch interval set when the link starts (shortens the hand-over to its send/receive threads) |
+| `CONNEX_PP_TRACE` / `CONNEX_PP_TRACE_DIR` | `0` / `/dev/shm` | per-step timestamps to `cxtrace-<pid>.txt` in that directory (`benchmarks/pp_upstream/trace_steps.py` merges them) |
+| `CONNEX_PP_TRACE_SYNC` | `0` | with tracing, synchronize after each step's calls to stamp when its GPU work ends (slows steps; diagnosis only) |
+
+`CONNEX_PP_STAGE_READY` is not a variable: a downstream stage prints a line
+starting with it once it serves (`benchmarks/k8s/wait_ready.sh` waits for it).
 
 ### PD KV transfer (`connex.pd`, vLLM connector and SGLang backend)
 
@@ -134,6 +190,15 @@ the fork's extensions fail to load `libcudart`.
 | `CONNEX_PD_HOST_STAGING` | `auto` | `auto`: stage KV through a pinned host mirror when the host has no GPUDirect RDMA driver (`nvidia_peermem`) or the plane refuses GPU memory; `1`: always; `0`: never (fail instead). Costs one PCIe copy per side and pinned host memory the size of the registered KV cache |
 | `CONNEX_RS_NET_DEVICES` | `auto` | as above (`UCX_NET_DEVICES` for the KV plane) |
 | `CONNEX_RS_CUDA_IPC` | `0` | allow UCX CUDA IPC between instances on one host (off: a reader's mapping keeps a dead peer's GPU memory allocated) |
+| `CONNEX_RS_BATCH` | `1` | post a whole batch of KV reads in one connex-rs call (>= 0.1.7); `0` = one call per read |
+| `CONNEX_PD_STAGING_VECTOR` | `1` | host staging gathers byte ranges with one vectorized copy; `0` = one copy per range |
+| `CONNEX_PD_STAGING_CHUNK_MB` | `64` | device scratch one staging gather may use (bounds the extra GPU memory) |
+| `CONNEX_PD_FRONT_ROUTER` / `CONNEX_PD_HTTP_URL` | unset | SGLang backend: front-router address and this instance's HTTP URL; with both set the instance registers in the PD pools |
+| `CONNEX_PD_REPLICA` | `0` | SGLang backend: replica index in the PD pool |
+| `CONNEX_PD_MODEL` | `default` | SGLang backend: model name the instance registers under |
+| `CONNEX_PD_BOOTSTRAP` | unset | SGLang backend, prefill: `host:port` advertised as the KV address |
+| `CONNEX_PD_ADMIN_TOKEN` | unset (loopback only) | PD router (`connex.serving.pd_router`): bearer token for pool admin from non-loopback clients |
+| `CONNEX_PD_INJECT_PULL_DELAY_S` | `0` | testing only: delay before each KV pull, to kill a prefill instance mid-transfer |
 
 ### RL weight sync (`connex.rl`)
 
@@ -145,6 +210,21 @@ the fork's extensions fail to load `libcudart`.
 | `CONNEX_RL_CHAIN` | `1` | registry side: readers that start together form a chain, each reading chunks from a reader still receiving, so the trainer sends the model once; `0`: every reader reads a full copy (the trainer or a finished peer) |
 | `CONNEX_RL_CHAIN_STALL_S` | `30` | a reader drops a still-receiving upstream that made no progress for this long and continues elsewhere |
 | `CONNEX_RL_CUDA_IPC` | `1` | when source and reader share a host and their GPUs can peer, copy GPU to GPU through a CUDA IPC handle instead of reading over the NIC. The mapping is closed right after each pull, so a dead source's memory is not kept alive; any IPC failure falls back to the RDMA read of the same source. `0`: always RDMA. Host arenas always use RDMA |
+| `CONNEX_ADVERTISE_IP` | first `ib*` IPv4 address, else the host name's address | address peers connect to for weight reads |
+| `CONNEX_TP_RANK` | current CUDA device index (`0` without CUDA) | SGLang loader: TP rank used in the subscriber's member name and endpoint id |
+| `CONNEX_RL_DEVICE` | unset (current CUDA device, else CPU) | testing only: force the device weights are loaded to |
+
+### Expert parallelism (`connex.ep`, vLLM and SGLang plugins)
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `CONNEX_EP` | unset | `1` enables the `connex_ep` plugin in vLLM / SGLang |
+| `CONNEX_EP_TRANSPORT` | `connex-rs` | SGLang: transport created when the scheduler starts; `none` skips it |
+| `CONNEX_EP_HOST` / `CONNEX_EP_PORT` | `127.0.0.1` / `0` (any free port) | SGLang: control endpoint of TP rank 0 |
+| `CONNEX_EP_CTL_FILE` | `$TMPDIR/connex-ep-ctl-<server port>.json` | where TP rank 0 advertises that endpoint |
+| `CONNEX_EP_IPC` | `1` | experts move between ranks of one host over CUDA IPC; `0`: over the transport (RDMA loopback) |
+| `CONNEX_EP_APPLY_SYNC` | `0` | `1`: apply map writes with a blocking device synchronize instead of stream ordering |
+| `CONNEX_EP_PROBE_TIMEOUT` / `CONNEX_EP_PROBE_PATH` | `3` / `/health` | group health probe of each instance |
 
 ### Engine patches (`integrations/vllm/patches`, applied at image build)
 
@@ -163,6 +243,7 @@ the fork's extensions fail to load `libcudart`.
 | `CONNEX_PP_FIX_MIXED_PREFILL` | `1` | mixed prefill/decode seq_lens fix |
 | `CONNEX_PP_VERIFY_SEQLENS` | `0` | debug check of host-built metadata |
 | `CONNEX_PP_PROFILE` | `0` | stage-0 phase profile and microbatch histogram |
+| `CONNEX_PP_TP_PROFILE` | `0` | log TP-rank receive/broadcast timing every 200 steps |
 | `CONNEX_PP_SKIP_PATCHES` | empty | comma-separated patch files for `apply_all.py` to skip |
 | `VLLM_EXTERNAL_PP_DEBUG` | unset | verbose external-PP logging |
 
