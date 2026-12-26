@@ -1029,3 +1029,27 @@ def test_dying_stage_is_failed_over_without_waiting_for_its_connections():
     ex._find = exm.ConnexPPExecutor._find.__get__(ex)
     exm.ConnexPPExecutor._on_message(ex, ("cxpp", 1, exm.CTL_SHARD, 0), ("DYING", "worker 5 died"))
     assert done.wait(2) and calls == [(r, "stage exiting")] and not r.alive
+
+
+@needs_vllm
+def test_tp_sibling_group_without_make_sibling_device_group(tmp_path):
+    """vLLM after #72636 has no GroupCoordinator.make_sibling_device_group;
+    the TP side communicator is made from the gathered group ranks."""
+    import torch.distributed as dist
+
+    from connex.adapters.vllm.pp.group import _sibling_device_group
+
+    calls = []
+    old = SimpleNamespace(make_sibling_device_group=lambda d: calls.append(d) or "pg")
+    assert _sibling_device_group(old, "x") == "pg" and calls == ["x"]
+
+    dist.init_process_group("gloo", init_method=f"file://{tmp_path / 'pg'}",
+                            rank=0, world_size=1)
+    try:
+        new = SimpleNamespace(ranks=[0], rank=0, device_group=dist.group.WORLD)
+        pg = _sibling_device_group(new, "connex_pp_sampled")
+        t = torch.arange(3)
+        dist.broadcast(t, src=0, group=pg)
+        assert t.tolist() == [0, 1, 2]
+    finally:
+        dist.destroy_process_group()

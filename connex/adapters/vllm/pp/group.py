@@ -8,7 +8,7 @@ allows) instead of NCCL:
 
 * ``isend_tensor_dict`` / ``irecv_tensor_dict``: the hidden states and
   residual passed from stage to stage;
-* ``make_sibling_device_group`` / ``sibling_broadcast``: the V2 model
+* ``sibling_broadcast`` (and ``make_sibling_device_group`` on older vLLM): the V2 model
   runner's broadcast of the sampled tokens from the last stage to the other
   stages (received asynchronously, see :mod:`hostwait`).
 
@@ -77,6 +77,28 @@ _INBOX_HORIZON = 4096
 TP_ENDPOINTS = os.getenv("CONNEX_PP_TP_ENDPOINTS", "1") == "1"
 
 
+def _sibling_device_group(coord, group_desc: str | None = None):
+    """A second device communicator with ``coord``'s membership, for
+    collectives that run beside the ones on ``coord.device_group``.
+    Collective over the whole world. vLLM before the PP broadcast group
+    (#72636) provides ``make_sibling_device_group``; newer vLLM does not, so
+    the ranks of every group are gathered and one group is made per set."""
+    make = getattr(coord, "make_sibling_device_group", None)
+    if make is not None:
+        return make(group_desc)
+    world = [None] * torch.distributed.get_world_size()
+    torch.distributed.all_gather_object(world, list(coord.ranks))
+    backend = torch.distributed.get_backend(coord.device_group)
+    sibling = None
+    for ranks in sorted({tuple(r) for r in world}):
+        pg = torch.distributed.new_group(list(ranks), backend=backend,
+                                         group_desc=group_desc)
+        if coord.rank in ranks:
+            sibling = pg
+    assert sibling is not None
+    return sibling
+
+
 class ConnexPPGroup(GroupCoordinator):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -112,6 +134,10 @@ class ConnexPPGroup(GroupCoordinator):
         self._route: list[str] = []
         self._last_shapes: dict[str, tuple] | None = None
         self._tp_sibling = None
+        # In-process mode with CONNEX_PP_SAMPLED_NCCL=1: sampled tokens go
+        # over vLLM's own broadcast group instead of the link.
+        self._sampled_nccl = (not self.external
+                              and os.getenv("CONNEX_PP_SAMPLED_NCCL") == "1")
         self._waiter = None
         self._pending_slots: dict[tuple, int] = {}
         self._deferred: deque = deque()
@@ -160,6 +186,11 @@ class ConnexPPGroup(GroupCoordinator):
             log.info("Connex PP group: stage %d of %d, TP rank %d%s", self.stage_rank,
                      num_stages, self.tp_rank,
                      f", endpoint {self.link.url}" if self.link else "")
+            if self.tp_size > 1:
+                # TP rank 0 receives the sampled tokens from the last stage
+                # and shares them over a side communicator of the TP group
+                # (made here: newer vLLM no longer asks the PP group for one).
+                self._tp_sibling = _sibling_device_group(self.tp, "connex_pp_sampled")
         else:
             # In-process PP: one link per rank, URLs exchanged over gloo.
             self.is_endpoint = True
@@ -412,17 +443,14 @@ class ConnexPPGroup(GroupCoordinator):
 
     # ------------------------------------------- sampled-token broadcast (V2)
     def make_sibling_device_group(self, group_desc: str | None = None):
-        if not self.external and os.getenv("CONNEX_PP_SAMPLED_NCCL") == "1":
-            self._sampled_nccl = True
+        # Only vLLM before #72636 calls this; newer vLLM passes its PP
+        # broadcast group to sibling_broadcast instead.
+        if self._sampled_nccl:
             return super().make_sibling_device_group(group_desc)
-        if self.external and self.tp_size > 1:
-            # Rank 0 receives from the last stage; the other TP ranks get the
-            # tokens from it over a side communicator of the TP group.
-            self._tp_sibling = self.tp.make_sibling_device_group(group_desc)
         return None
 
     def sibling_broadcast(self, tensor: torch.Tensor, src: int, group) -> None:
-        if getattr(self, "_sampled_nccl", False):
+        if self._sampled_nccl:
             return super().sibling_broadcast(tensor, src, group)
         if self._local_step:
             return  # the receiver keeps whatever the tensor holds
