@@ -16,30 +16,30 @@ The client is designed to be lightweight, with all control plane state
 managed by the Front Router service.
 """
 
-import json
 import logging
-import os
 import random
 import threading
 import time
 from dataclasses import dataclass, field
-from enum import IntEnum
 from typing import Any, Callable, Dict, List, Optional
 
 import zmq
 
+# Wire types shared with the Front Router, defined once in connex.epc_types
+# (re-exported here: connex.epc_client.RouteEntry etc. keep working).
+from connex.epc_types import (
+    Event,
+    EventType,
+    LogicalEndpointID,
+    RouteEntry,
+    RouteState,
+    TransportCapability,
+    env_float,
+)
+
+_env_float = env_float
+
 logger = logging.getLogger(__name__)
-
-
-def _env_float(name: str, default: float) -> float:
-    raw = os.environ.get(name)
-    if raw is None or raw == "":
-        return default
-    try:
-        return float(raw)
-    except ValueError:
-        logger.warning("Ignoring invalid %s=%r", name, raw)
-        return default
 
 
 # Client-side knobs.  Defaults: 1 s heartbeat (matching the router's 3 s
@@ -54,91 +54,6 @@ ENV_HEARTBEAT_TIMEOUT_MS = "CONNEX_EPC_HEARTBEAT_TIMEOUT_MS"
 # ============================================================================
 # Shared Types
 # ============================================================================
-
-class RouteState(IntEnum):
-    UNKNOWN = 0
-    ACTIVE = 1
-    DRAINING = 2
-    MIGRATING = 3
-    UNHEALTHY = 4
-
-
-class EventType(IntEnum):
-    ENDPOINT_REGISTERED = 0
-    ENDPOINT_DEREGISTERED = 1
-    ENDPOINT_UNHEALTHY = 2
-    EPOCH_BUMPED = 3
-    PREPARE_MIGRATION = 4
-    SHADOW_READY = 5
-    CUTOVER_START = 6
-    CUTOVER_COMPLETE = 7
-    MIGRATION_FAILED = 8
-    ROUTE_UPDATED = 9
-
-
-class TransportCapability(IntEnum):
-    ZEROMQ = 0
-    UCX_TCP = 1
-    UCX_RDMA = 2
-    GPU_DIRECT = 3
-    MOONCAKE_TE = 4
-
-
-@dataclass
-class LogicalEndpointID:
-    model_name: str
-    stage_idx: int
-    shard_idx: int = 0
-    replica_idx: int = 0
-    
-    def to_key(self) -> str:
-        return f"{self.model_name}:{self.stage_idx}:{self.shard_idx}:{self.replica_idx}"
-    
-    @classmethod
-    def from_key(cls, key: str) -> "LogicalEndpointID":
-        parts = key.split(":")
-        return cls(
-            model_name=parts[0],
-            stage_idx=int(parts[1]),
-            shard_idx=int(parts[2]) if len(parts) > 2 else 0,
-            replica_idx=int(parts[3]) if len(parts) > 3 else 0,
-        )
-    
-    def to_dict(self) -> Dict[str, Any]:
-        return {
-            "model_name": self.model_name,
-            "stage_idx": self.stage_idx,
-            "shard_idx": self.shard_idx,
-            "replica_idx": self.replica_idx,
-        }
-    
-    @classmethod
-    def from_dict(cls, d: Dict[str, Any]) -> "LogicalEndpointID":
-        return cls(**d)
-
-
-@dataclass
-class RouteEntry:
-    lid: LogicalEndpointID
-    addresses: List[str]
-    capabilities: List[TransportCapability]
-    epoch: int
-    state: RouteState = RouteState.ACTIVE
-    # shards in this endpoint's group (e.g. TP ranks of one stage); 1 = none
-    group_size: int = 1
-    
-    @classmethod
-    def from_dict(cls, d: Dict[str, Any]) -> "RouteEntry":
-        return cls(
-            lid=LogicalEndpointID.from_dict(d["lid"]),
-            addresses=d["addresses"],
-            capabilities=[TransportCapability(c) for c in d["capabilities"]],
-            epoch=d["epoch"],
-            state=RouteState(d.get("state", RouteState.ACTIVE)),
-            group_size=int(d.get("group_size")
-                           or (d.get("metadata") or {}).get("group_size") or 1),
-        )
-
 
 def serving_routes(routes: List["RouteEntry"]) -> List["RouteEntry"]:
     """The routes peers should talk to: ungrouped endpoints, plus shard 0 of
@@ -158,33 +73,6 @@ def serving_routes(routes: List["RouteEntry"]) -> List["RouteEntry"]:
                                               r.lid.replica_idx)] >= set(range(r.group_size)):
             out.append(r)
     return out
-
-
-@dataclass
-class Event:
-    type: EventType
-    epoch: int
-    payload: Dict[str, Any]
-    timestamp: float = field(default_factory=time.time)
-    source_lid: Optional[str] = None
-    # Router publish sequence number (None with older routers).
-    seq: Optional[int] = None
-    # Set by the client when the local route cache already reflects this
-    # event (applied incrementally or covered by a refresh), so built-in
-    # handlers can skip the legacy full refresh_routes().
-    cache_synced: bool = False
-    
-    @classmethod
-    def deserialize(cls, data: bytes) -> "Event":
-        d = json.loads(data.decode("utf-8"))
-        return cls(
-            type=EventType(d["type"]),
-            epoch=d["epoch"],
-            payload=d["payload"],
-            timestamp=d.get("timestamp", time.time()),
-            source_lid=d.get("source_lid"),
-            seq=d.get("seq"),
-        )
 
 
 # ============================================================================

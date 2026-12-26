@@ -58,7 +58,7 @@ def setup_ucx_env(ip: str) -> None:
     if os.getenv("CONNEX_RS_CUDA_IPC", "0") != "1" and not os.getenv("UCX_TLS"):
         os.environ["UCX_TLS"] = "^cuda_ipc"
     if not os.getenv("UCX_NET_DEVICES"):
-        from connex.pp.transports import ucx_net_devices_for_ip
+        from connex.net import ucx_net_devices_for_ip
 
         nd = os.getenv("CONNEX_RS_NET_DEVICES", "auto")
         nd = ucx_net_devices_for_ip(ip) if nd == "auto" else nd
@@ -274,12 +274,13 @@ def backend_from_env() -> str:
 
 def resolve_backend(name: Optional[str]) -> str:
     """Normalize a backend name; empty or ``auto`` picks one automatically."""
-    b = (name or "auto").strip().lower()
-    b = {"connexrs": "connex-rs", "connex_rs": "connex-rs", "rs": "connex-rs"}.get(b, b)
+    from connex.net import normalize_backend
+
+    b = normalize_backend(name)
     if b == "auto":
         import importlib.util
 
-        from connex.pp.transports import rdma_present
+        from connex.net import rdma_present
 
         if importlib.util.find_spec("connex_rs") is not None and rdma_present():
             return "connex-rs"

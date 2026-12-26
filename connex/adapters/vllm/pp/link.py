@@ -121,15 +121,12 @@ _DTYPES = {str(d): d for d in (torch.float16, torch.bfloat16, torch.float32, tor
 
 
 def local_ip() -> str:
-    for name in ("CONNEX_RS_LOCAL_IP", "CONNEX_HOST_IP", "VLLM_HOST_IP"):
-        if os.getenv(name):
-            return os.environ[name]
-    try:
-        from vllm.utils.network_utils import get_ip
+    """CONNEX_RS_LOCAL_IP / CONNEX_HOST_IP / VLLM_HOST_IP, else vLLM's
+    get_ip(), else 127.0.0.1."""
+    from connex.net import ENV_VLLM_PP, PROBE_VLLM_PP
+    from connex.net import local_ip as _local_ip
 
-        return get_ip()
-    except Exception:  # noqa: BLE001
-        return "127.0.0.1"
+    return _local_ip(ENV_VLLM_PP, PROBE_VLLM_PP, default="127.0.0.1")
 
 
 def _gpudirect() -> bool:

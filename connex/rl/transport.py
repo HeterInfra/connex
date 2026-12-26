@@ -11,31 +11,17 @@ for the survivors.
 tests and single-process benchmarks), with failure injection.
 """
 import os
-import socket
-import subprocess
 import threading
 import uuid
+
+from connex.net import ENV_RL, PROBE_RL, local_ip
 
 
 def advertise_ip():
     """Address peers should connect to: $CONNEX_ADVERTISE_IP, else the first
-    InfiniBand (ib*) IPv4 address, else the address of the host name."""
-    ip = os.environ.get("CONNEX_ADVERTISE_IP")
-    if ip:
-        return ip
-    try:
-        out = subprocess.run(["ip", "-4", "-o", "addr"], capture_output=True, text=True,
-                             timeout=2).stdout
-        for line in out.splitlines():
-            f = line.split()
-            if len(f) > 3 and f[1].startswith("ib"):
-                return f[3].split("/")[0]
-    except (OSError, subprocess.SubprocessError):
-        pass
-    try:
-        return socket.gethostbyname(socket.gethostname())
-    except OSError:
-        return "127.0.0.1"
+    InfiniBand (ib*) IPv4 address, else the address of the host name, else
+    127.0.0.1."""
+    return local_ip(ENV_RL, PROBE_RL, default="127.0.0.1")
 
 
 class TransferError(RuntimeError):

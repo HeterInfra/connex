@@ -21,10 +21,28 @@ carry it:
 
 from __future__ import annotations
 
-import ipaddress
 import logging
 import os
 from typing import Optional, Protocol
+
+# Host network helpers live in connex.net; the names below stay importable
+# from here (and patchable: backend_from_env looks up rdma_present in this
+# module).
+from connex.net import (
+    CONNEXRS_ALIASES,
+    ENV_PP,
+    PROBE_PP,
+    ZMQ_ALIASES,
+    if_ipv4,
+    iface_of,
+    local_ip,
+    normalize_backend,
+    rdma_present,
+    ucx_net_devices_for_ip,
+)
+
+_if_ipv4 = if_ipv4
+_iface_of = iface_of
 
 try:
     from mooncake.engine import TransferEngine as _MooncakeTE  # type: ignore
@@ -49,19 +67,6 @@ BACKENDS = ("connex-rs", "mooncake", "zmq")
 DEFAULT_BACKEND = "auto"
 
 
-def rdma_present(sysfs: str = "/sys/class/infiniband", dev: str = "/dev/infiniband") -> bool:
-    """An RDMA device is usable: listed in sysfs (visible in containers
-    too) and its uverbs node is present and accessible (needs the device
-    passed into the container)."""
-    try:
-        if not any(not d.startswith(".") for d in os.listdir(sysfs)):
-            return False
-        return any(d.startswith("uverbs") and os.access(os.path.join(dev, d), os.R_OK | os.W_OK)
-                   for d in os.listdir(dev))
-    except OSError:
-        return False
-
-
 def backend_from_env() -> str:
     """CONNEX_PP_BACKEND: connex-rs | mooncake | zmq | auto (default).
 
@@ -70,9 +75,8 @@ def backend_from_env() -> str:
     same-identity rejoin); otherwise Mooncake when installed (without RDMA,
     UCX's TCP path for one-sided reads is several times slower than
     Mooncake's); otherwise ZeroMQ only. "zmq" = no transfer engine."""
-    b = (os.getenv("CONNEX_PP_BACKEND") or DEFAULT_BACKEND).strip().lower()
-    b = {"connexrs": "connex-rs", "connex_rs": "connex-rs", "rs": "connex-rs",
-         "none": "zmq", "zeromq": "zmq"}.get(b, b)
+    b = normalize_backend(os.getenv("CONNEX_PP_BACKEND"), DEFAULT_BACKEND,
+                          {**CONNEXRS_ALIASES, **ZMQ_ALIASES})
     if b == "auto":
         import importlib.util
 
@@ -100,82 +104,12 @@ def _local_ip(stage_idx: int, front_router_addr: str, net, log: logging.Logger,
               *env: str) -> str:
     """First of the given env vars, then CONNEX_HOST_IP / VLLM_HOST_IP, the
     IPv4 of interface net1, else the front router's host."""
-    for name in (*env, "CONNEX_HOST_IP", "VLLM_HOST_IP"):
-        if os.getenv(name):
-            return os.environ[name]
-    try:
-        import netifaces
-
-        if "net1" in netifaces.interfaces():
-            addrs = netifaces.ifaddresses("net1")
-            if netifaces.AF_INET in addrs:
-                return addrs[netifaces.AF_INET][0]["addr"]
-    except Exception:  # noqa: BLE001
-        pass
+    ip = local_ip((*env, *ENV_PP), PROBE_PP, default=None)
+    if ip:
+        return ip
     ip, _ = net.split_host_port(front_router_addr)
     log.warning("Stage %s: Could not get local IP, using front_router host: %s", stage_idx, ip)
     return ip
-
-
-def _if_ipv4(ifname: str) -> str | None:
-    import fcntl
-    import socket
-    import struct as _st
-
-    try:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-            r = fcntl.ioctl(s.fileno(), 0x8915,  # SIOCGIFADDR
-                            _st.pack("256s", ifname[:15].encode()))
-        return socket.inet_ntoa(r[20:24])
-    except OSError:
-        return None
-
-
-def _iface_of(ip: str) -> str | None:
-    """The network interface that carries ``ip`` ("lo" for loopback)."""
-    import socket
-
-    try:
-        if ipaddress.ip_address(ip).is_loopback:
-            return "lo"
-    except ValueError:
-        return None
-    try:
-        names = [n for _, n in socket.if_nameindex()]
-    except OSError:
-        return None
-    return next((n for n in names if _if_ipv4(n) == ip), None)
-
-
-def ucx_net_devices_for_ip(ip: str, sysfs: str = "/sys/class/infiniband",
-                           iface_of=_iface_of) -> str | None:
-    """UCX_NET_DEVICES for an endpoint listening on ``ip``: "<rdma dev>:1,<netdev>"
-    for the RDMA device whose network interface has address ``ip``; with a
-    single RDMA device and ``ip`` on another interface (loopback, a pod or
-    bridge network), that device plus the interface carrying ``ip``. None
-    without RDMA or when ``ip`` is on no local interface. The interface that
-    carries ``ip`` must be listed: UCX's connection manager only uses listed
-    devices, and without it every connect fails with "Destination is
-    unreachable"."""
-    try:
-        devs = sorted(os.listdir(sysfs))
-    except OSError:
-        return None
-    found = []
-    for d in devs:
-        try:
-            nets = sorted(os.listdir(os.path.join(sysfs, d, "device", "net")))
-        except OSError:
-            nets = []
-        for n in nets:
-            found.append((d, n))
-            if _if_ipv4(n) == ip:
-                return f"{d}:1,{n}"
-    if len(devs) == 1:
-        own = iface_of(ip)
-        if own:
-            return f"{devs[0]}:1,{own}"
-    return None
 
 
 def create_connexrs_engine(stage_idx: int, replica_idx: int, model: str,
