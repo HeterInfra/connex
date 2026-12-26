@@ -96,6 +96,10 @@ class ConnexPPGroup(GroupCoordinator):
         step_bytes = max(step_bytes, int(os.getenv("CONNEX_PP_IPC_SLOT_MB", "0")) << 20)
         ring_mb = int(os.getenv("CONNEX_PP_RING_MB", "0")) or max(
             64, -(-(parallel_config.pipeline_parallel_size + 1) * step_bytes // (1 << 20)))
+        log.info("connex-pp: ring %d MiB per direction (%s; step %.1f MiB = %d tokens x "
+                 "hidden %d x 2 x %d B)", ring_mb,
+                 "CONNEX_PP_RING_MB" if os.getenv("CONNEX_PP_RING_MB") else "from engine config",
+                 step_bytes / (1 << 20), self._max_batched, self._hidden, elem)
         self.stage_rank = getattr(parallel_config, "pipeline_stage_rank", None)
         self.external = self.stage_rank is not None
         self.tp = get_tp_group()

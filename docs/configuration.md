@@ -150,7 +150,7 @@ behaviour these tune.
 | `CONNEX_PP_MODEL_ID` | `cxpp` | model id in the connex-rs endpoint ids; must match on every stage |
 | `CONNEX_PP_STATE_DIR` | `/dev/shm` | where a stage server keeps the stage-0 URLs it re-announces itself to after a restart |
 | `CONNEX_PP_GPU_DIR` | `/dev/shm` | where endpoints publish their GPU identity to decide whether same-host CUDA IPC works (also used by `connex.rl`) |
-| `CONNEX_PP_RING_MB` | `max(64, (PP+1) × largest step)` MiB, where a step is max-batched tokens × hidden size × 2 (hidden + residual) × dtype size | registered GPU buffer per direction for RDMA |
+| `CONNEX_PP_RING_MB` | `max(64, (PP+1) × largest step)` MiB, where a step is max-batched tokens × hidden size × 2 (hidden + residual) × dtype size | registered GPU buffer per direction for RDMA; the chosen size is logged at startup, and `connex_pp_stats()` reports `send_ring_full_waits`/`recv_ring_full_waits` and the seconds spent waiting (an undersized ring shows up there, an oversized one as fewer KV blocks) |
 | `CONNEX_PP_IPC_SLOT_MB` | `0` | lower bound on the per-step slot size used for the ring and CUDA IPC slots |
 | `CONNEX_PP_CHAN_RESERVE_MB` | number of rings × IPC slots × slot size (2 rings on a middle stage, 1 on the first and last) | GPU memory held for push-channel rings until the first one is created; `0` = none |
 | `CONNEX_PP_PROFILE_HOLD` | `1` | hold the link's ring memory while vLLM profiles, so the KV cache is sized around it; `0` = off |

@@ -37,6 +37,17 @@ def test_ring_blocks_until_free():
     t0 = time.monotonic()
     assert r.alloc(512, timeout=2) == 0
     assert time.monotonic() - t0 >= 0.04
+    assert r.full_waits == 1 and r.full_wait_s >= 0.04
+
+
+def test_ring_counts_full_waits():
+    r = _Ring(1024)
+    r.alloc(512)
+    r.alloc(512)
+    assert r.full_waits == 0 and r.full_wait_s == 0.0
+    with pytest.raises(TimeoutError):
+        r.alloc(512, timeout=0.02)
+    assert r.full_waits == 1 and r.full_wait_s >= 0.02
 
 
 def test_ring_rejects_oversized_message():

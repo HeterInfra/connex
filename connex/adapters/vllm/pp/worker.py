@@ -119,4 +119,10 @@ class ConnexPPWorker(Worker):
         link = getattr(group, "link", None)
         if link is not None:
             out.update(link.stats)
+            for name in ("send_ring", "recv_ring"):
+                ring = getattr(link, name, None)
+                if ring is not None:
+                    out[f"{name}_mb"] = ring.size >> 20
+                    out[f"{name}_full_waits"] = ring.full_waits
+                    out[f"{name}_full_wait_s"] = round(ring.full_wait_s, 6)
         return out

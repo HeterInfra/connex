@@ -168,6 +168,8 @@ class _Ring:
         self.head = 0          # next allocation offset
         self.live: dict[int, int] = {}   # offset -> length
         self.cv = threading.Condition()
+        self.full_waits = 0    # allocations that found the ring full
+        self.full_wait_s = 0.0  # time spent waiting for space
 
     def _fits(self, n: int) -> int | None:
         if n > self.size:
@@ -188,15 +190,22 @@ class _Ring:
     def alloc(self, n: int, timeout: float | None = None) -> int:
         n = (n + _ALIGN - 1) // _ALIGN * _ALIGN
         deadline = None if timeout is None else time.monotonic() + timeout
+        waited_from = None
         with self.cv:
             while True:
                 off = self._fits(n)
                 if off is not None:
                     self.live[off] = n
                     self.head = off + n
+                    if waited_from is not None:
+                        self.full_wait_s += time.monotonic() - waited_from
                     return off
+                if waited_from is None:
+                    waited_from = time.monotonic()
+                    self.full_waits += 1
                 rem = None if deadline is None else deadline - time.monotonic()
                 if rem is not None and rem <= 0:
+                    self.full_wait_s += time.monotonic() - waited_from
                     raise TimeoutError(f"ring full for {timeout:.1f} s ({len(self.live)} "
                                        "messages held)")
                 self.cv.wait(0.002)
